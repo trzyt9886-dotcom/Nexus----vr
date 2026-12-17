@@ -1,0 +1,103 @@
+name: Compilar NEXUS VR (APK)
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "*.zip"
+
+env:
+  GODOT_VERSION: "4.4.1"
+
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Descompactar o projeto
+        run: |
+          unzip -q "$(ls orbe-vr-src*.zip | head -n1)" -d src
+          ls src
+          # aceita o zip com ou sem pasta raiz
+          if [ -d src/orbe-vr ]; then mv src/orbe-vr/* src/; fi
+          test -f src/godot/project.godot
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Instalar componentes do Android SDK
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "platform-tools" "build-tools;35.0.1" "platforms;android-34" "platforms;android-35" "cmake;3.10.2.4988404" "ndk;28.1.13356709"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+
+      - name: Compilar o plugin Android (AAR)
+        working-directory: src/android-plugin
+        run: |
+          gradle --no-daemon :orbenative:assembleRelease
+          mkdir -p ../godot/addons/orbe_native/bin
+          cp orbenative/build/outputs/aar/orbenative-release.aar ../godot/addons/orbe_native/bin/orbenative-release.aar
+          ls -la ../godot/addons/orbe_native/bin
+
+      - name: Baixar Godot e modelos de exportação
+        run: |
+          base="https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}-stable"
+          curl -fsSL -o godot.zip "$base/Godot_v${GODOT_VERSION}-stable_linux.x86_64.zip"
+          curl -fsSL -o templates.tpz "$base/Godot_v${GODOT_VERSION}-stable_export_templates.tpz"
+          unzip -q godot.zip
+          mv Godot_v${GODOT_VERSION}-stable_linux.x86_64 godot-bin
+          chmod +x godot-bin
+          mkdir -p ~/.local/share/godot/export_templates
+          unzip -q templates.tpz -d tpl
+          mv tpl/templates ~/.local/share/godot/export_templates/${GODOT_VERSION}.stable
+
+      - name: Configurar o editor do Godot (SDK, Java, chave de debug)
+        run: |
+          keytool -genkeypair -v -keystore "$HOME/debug.keystore" -storepass android -keypass android \
+            -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+          mkdir -p ~/.config/godot
+          for f in editor_settings-4.tres editor_settings-4.4.tres; do
+            cat > ~/.config/godot/$f <<EOS
+          [gd_resource type="EditorSettings" format=3]
+
+          [resource]
+          export/android/android_sdk_path = "$ANDROID_HOME"
+          export/android/java_sdk_path = "$JAVA_HOME"
+          export/android/debug_keystore = "$HOME/debug.keystore"
+          export/android/debug_keystore_user = "androiddebugkey"
+          export/android/debug_keystore_pass = "android"
+          EOS
+          done
+          sed -i 's/^ *//' ~/.config/godot/editor_settings-4*.tres
+
+      - name: Preparar o modelo de build Android (Gradle)
+        working-directory: src/godot
+        run: |
+          mkdir -p android/build
+          unzip -q ~/.local/share/godot/export_templates/${GODOT_VERSION}.stable/android_source.zip -d android/build
+          echo "${GODOT_VERSION}.stable" > android/.build_version
+          touch android/build/.gdignore
+
+      - name: Importar recursos
+        working-directory: src/godot
+        run: ../../godot-bin --headless --import || true
+
+      - name: Exportar APK
+        working-directory: src/godot
+        run: |
+          mkdir -p ../../out
+          ../../godot-bin --headless --export-debug "Android" ../../out/orbe-vr.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: orbe-vr-apk
+          path: out/orbe-vr.apk
